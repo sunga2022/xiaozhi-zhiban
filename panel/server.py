@@ -44,6 +44,15 @@ from adb_manager import (is_adb_available, get_adb_status, detect_devices, is_xw
                           poweroff_device, get_device_logs, _find_adb,
                           init_device, is_device_initialized, factory_reset_device,
                           check_xwebd_env, uninstall_sair)
+from ai_config import (
+    get_ai_config_manager,
+    LLM_PROVIDERS,
+    ASR_CLOUD_PRESETS,
+    EDGE_TTS_VOICES,
+)
+from ai_gateway import get_ai_gateway
+from media_service import get_media_service
+from nas_media import get_nas_library
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -1370,6 +1379,185 @@ def _api_emergency_nuke(handler, xwebd, body, query):
     return _STREAM_SENTINEL
 
 
+# ==================== 本地 AI 语音网关 / 大模型 / 抖音 / NAS 视频库 API ====================
+
+@_api_route("GET", "/api/ai/config")
+def _api_ai_config_get(handler, xwebd, body, query):
+    mgr = get_ai_config_manager()
+    peer_host = xwebd.host if xwebd else None
+    return {
+        "config": mgr.get(),
+        "presets": {
+            "llm_providers": LLM_PROVIDERS,
+            "asr_cloud_presets": ASR_CLOUD_PRESETS,
+            "edge_tts_voices": EDGE_TTS_VOICES,
+        },
+        "status": get_ai_gateway().get_status(peer_host=peer_host),
+        "media": get_media_service().get_state(),
+        "nas_summary": get_nas_library().get_summary(),
+    }
+
+
+@_api_route("PUT", "/api/ai/config")
+def _api_ai_config_put(handler, xwebd, body, query):
+    mgr = get_ai_config_manager()
+    old_cfg = mgr.get()
+    new_cfg = mgr.update(body or {})
+
+    old_gw = old_cfg.get("gateway", {})
+    new_gw = new_cfg.get("gateway", {})
+    gw = get_ai_gateway()
+    if (old_gw.get("enabled") != new_gw.get("enabled")
+            or old_gw.get("port") != new_gw.get("port")
+            or old_gw.get("host") != new_gw.get("host")):
+        if new_gw.get("enabled", True):
+            gw.restart()
+        else:
+            gw.stop()
+
+    if body and "nas" in body:
+        get_nas_library().scan(force=True)
+
+    peer_host = xwebd.host if xwebd else None
+    return {
+        "ok": True,
+        "config": new_cfg,
+        "status": gw.get_status(peer_host=peer_host),
+        "nas_summary": get_nas_library().get_summary(),
+    }
+
+
+@_api_route("GET", "/api/ai/status")
+def _api_ai_status(handler, xwebd, body, query):
+    peer_host = xwebd.host if xwebd else None
+    return {
+        "gateway": get_ai_gateway().get_status(peer_host=peer_host),
+        "media": get_media_service().get_state(),
+        "nas_summary": get_nas_library().get_summary(),
+    }
+
+
+@_api_route("POST", "/api/ai/apply-to-device")
+@_requires_xwebd
+def _api_ai_apply_to_device(handler, xwebd, body, query):
+    gw = get_ai_gateway()
+    if not gw.get_status().get("running"):
+        gw.start()
+    status = gw.get_status(peer_host=xwebd.host)
+    ws_url = (body or {}).get("ws_url") or status["ws_url"]
+    res = xwebd.set_assistant_config({
+        "skip_activation": 1,
+        "custom_ws_url": ws_url,
+    })
+    if isinstance(res, dict) and res.get("error"):
+        return {"ok": False, "error": res["error"], "ws_url": ws_url}, 502
+    return {"ok": True, "ws_url": ws_url, "device_response": res}
+
+
+@_api_route("POST", "/api/ai/chat")
+def _api_ai_chat(handler, xwebd, body, query):
+    text = ((body or {}).get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "请输入测试指令或对话内容"}, 400
+    try:
+        return get_ai_gateway().test_chat(text)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}, 500
+
+
+@_api_route("GET", "/api/ai/ollama-models")
+def _api_ai_ollama_models(handler, xwebd, body, query):
+    cfg = get_ai_config_manager().get()
+    base = (cfg.get("llm", {}).get("base_url") or "http://127.0.0.1:11434/v1").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    try:
+        req = Request(base + "/api/tags", method="GET")
+        with urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = [m.get("name") for m in (data.get("models") or []) if m.get("name")]
+        return {"ok": True, "models": models}
+    except Exception as e:
+        return {"ok": False, "models": [], "error": f"连接 Ollama 失败: {e}"}
+
+
+@_api_route("GET", "/api/media/state")
+def _api_media_state(handler, xwebd, body, query):
+    ms = get_media_service()
+    if query and query.get("player") == ["1"]:
+        ms.note_player_heartbeat()
+    return ms.get_state()
+
+
+@_api_route("POST", "/api/media/douyin/play")
+def _api_media_douyin_play(handler, xwebd, body, query):
+    b = body or {}
+    q = (b.get("query") or "").strip()
+    if not q:
+        return {"ok": False, "error": "请输入歌名、电影名或抖音链接"}, 400
+    media_type = b.get("media_type") or "music"
+    target = b.get("target") or None
+    res = get_media_service().play_douyin(q, media_type=media_type, target=target)
+    # 不向 HTTP JSON 返回二进制 Opus 帧列表
+    if "opus_packets" in res:
+        res = {k: v for k, v in res.items() if k != "opus_packets"}
+    return res
+
+
+@_api_route("POST", "/api/media/control")
+def _api_media_control(handler, xwebd, body, query):
+    action = ((body or {}).get("action") or "").strip()
+    if not action:
+        return {"ok": False, "error": "缺少 action 参数"}, 400
+    return get_media_service().control_media(action)
+
+
+@_api_route("GET", "/api/nas/videos")
+def _api_nas_videos(handler, xwebd, body, query):
+    lib = get_nas_library()
+    category = (query.get("category", [""])[0] if query else "")
+    q = (query.get("q", [""])[0] if query else "")
+    videos = lib.list_videos(category=category, query=q, limit=300)
+    cfg = get_ai_config_manager().get()
+    return {
+        "summary": lib.get_summary(),
+        "videos": videos,
+        "sources": cfg.get("nas", {}).get("sources", []),
+        "play_mode": cfg.get("nas", {}).get("play_mode", "web"),
+    }
+
+
+@_api_route("POST", "/api/nas/scan")
+def _api_nas_scan(handler, xwebd, body, query):
+    lib = get_nas_library()
+    summary = lib.scan(force=True)
+    return {
+        "ok": True,
+        "summary": summary,
+        "videos": lib.list_videos(limit=300),
+    }
+
+
+@_api_route("POST", "/api/nas/play")
+def _api_nas_play(handler, xwebd, body, query):
+    b = body or {}
+    return get_media_service().play_nas(
+        query=(b.get("query") or "").strip(),
+        category=(b.get("category") or "").strip(),
+        video_id=(b.get("id") or "").strip(),
+    )
+
+
+@_api_route("POST", "/api/nas/category")
+def _api_nas_category(handler, xwebd, body, query):
+    b = body or {}
+    vid = (b.get("id") or "").strip()
+    cat = (b.get("category") or "").strip()
+    if not vid or not cat:
+        return {"ok": False, "error": "缺少 id 或 category 参数"}, 400
+    return get_nas_library().set_video_category(vid, cat)
+
+
 class ControlPanelHandler(BaseHTTPRequestHandler):
     """控制面板 HTTP 请求处理器
 
@@ -1379,13 +1567,15 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
     - API 路由：将 /api/ 开头的请求路由到对应的处理逻辑
     - 请求代理：将设备控制请求转发到 xwebd 服务
     - 文件上传：处理 multipart/form-data 上传并代理到设备端
+    - NAS 视频流式播放：支持 HTTP Range 206 拖拽进度条
     """
 
     def log_message(self, format, *args):
         msg = format % args
         skip_paths = ['/api/panel/logs/stream', '/api/device/logs/stream',
                       '/api/logs?', '/api/panel/logs?',
-                      '/api/status', '/api/assistant/status', '/api/services']
+                      '/api/status', '/api/assistant/status', '/api/services',
+                      '/api/media/state', '/api/ai/status']
         for p in skip_paths:
             if p in msg:
                 return
@@ -1438,6 +1628,73 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_nas_stream(self, query):
+        """流式传输 NAS 视频文件，完整支持 HTTP Range (206 Partial Content)"""
+        vid = (query.get("id", [""])[0] if query else "").strip()
+        if not vid:
+            self.send_error(400, "Missing video id")
+            return
+        lib = get_nas_library()
+        video = lib.get_video(vid, include_path=True)
+        if not video or not os.path.isfile(video["path"]):
+            self.send_error(404, "Video not found")
+            return
+
+        filepath = video["path"]
+        file_size = os.path.getsize(filepath)
+        mime_type = lib.guess_mime(filepath)
+        range_hdr = self.headers.get("Range", "")
+
+        start = 0
+        end = file_size - 1
+        status_code = 200
+
+        if range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",")[0].strip()
+            parts = spec.split("-", 1)
+            try:
+                if parts[0]:
+                    start = int(parts[0])
+                    if len(parts) > 1 and parts[1]:
+                        end = int(parts[1])
+                elif len(parts) > 1 and parts[1]:
+                    suffix = int(parts[1])
+                    start = max(0, file_size - suffix)
+                if start >= file_size or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.end_headers()
+                    return
+                end = min(end, file_size - 1)
+                status_code = 206
+            except ValueError:
+                start = 0
+                end = file_size - 1
+                status_code = 200
+
+        length = end - start + 1
+        self.send_response(status_code)
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status_code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.end_headers()
+
+        chunk_size = 256 * 1024
+        try:
+            with open(filepath, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    data = f.read(min(chunk_size, remaining))
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    remaining -= len(data)
+        except (ConnectionAbortedError, BrokenPipeError, OSError):
+            pass
+
     def _read_body(self):
         """读取并解析 HTTP 请求体中的 JSON 数据
 
@@ -1459,21 +1716,28 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
 
         路由规则：
         - / 或 /index.html → 返回前端主页面
+        - /player → 返回 NAS/媒体内置播放器页面
         - /style.css → 返回样式文件
         - /app.js → 返回前端脚本
+        - /api/nas/stream → NAS 视频 HTTP Range 流式播放
         - /api/* → 转发到 API 处理器
         - 其他 → 返回 404
         """
         parsed = urlparse(self.path)
         path = parsed.path
+        query = parse_qs(parsed.query)
         if path == "/" or path == "/index.html":
             self._send_file(os.path.join(STATIC_DIR, "index.html"), "text/html; charset=utf-8")
+        elif path == "/player" or path == "/player.html":
+            self._send_file(os.path.join(STATIC_DIR, "player.html"), "text/html; charset=utf-8")
         elif path == "/style.css":
             self._send_file(os.path.join(STATIC_DIR, "style.css"), "text/css; charset=utf-8")
         elif path == "/app.js":
             self._send_file(os.path.join(STATIC_DIR, "app.js"), "application/javascript; charset=utf-8")
+        elif path == "/api/nas/stream":
+            self._handle_nas_stream(query)
         elif path.startswith("/api/"):
-            self._handle_api("GET", path, None, parse_qs(parsed.query))
+            self._handle_api("GET", path, None, query)
         else:
             self.send_error(404)
 
@@ -1698,6 +1962,9 @@ def create_server(host="0.0.0.0", port=DEFAULT_PANEL_PORT, device_host=DEFAULT_D
         xwebd_api.check_connection()
     set_apis(xwebd_api)
 
+    get_media_service().set_panel_port(port)
+    get_ai_gateway().start()
+
     logger.info("创建服务器: %s:%d, device=%s", host, port, device_host)
     server = ThreadingHTTPServer((host, port), ControlPanelHandler)
     return server
@@ -1717,10 +1984,14 @@ def start_server(host="0.0.0.0", port=DEFAULT_PANEL_PORT, device_host=DEFAULT_DE
     """
     server = create_server(host, port, device_host)
     url = f"http://localhost:{port}"
-    logger.info("服务器启动: %s", url)
+    gw_status = get_ai_gateway().get_status(peer_host=device_host)
+    logger.info("服务器启动: %s, 本地AI网关: %s", url, gw_status.get("ws_url"))
 
-    print(f"=== xiaozhi-zhiban 控制面板 v3.0 ===")
+    print(f"=== xiaozhi-zhiban 控制面板 v3.0 (免激活 + 多大模型 + 抖音/NAS) ===")
     print(f"  面板: {url}")
+    print(f"  NAS 播放器: {url}/player")
+    if gw_status.get("running"):
+        print(f"  本地 AI 语音网关 (免激活直连): {gw_status.get('ws_url')}")
     print(f"  xwebd: {device_host}:{XWEBD_PORT}")
     print(f"  按 Ctrl+C 停止")
     print()
@@ -1733,4 +2004,5 @@ def start_server(host="0.0.0.0", port=DEFAULT_PANEL_PORT, device_host=DEFAULT_DE
     except KeyboardInterrupt:
         print("\n服务器已停止")
         logger.info("服务器已停止")
+        get_ai_gateway().stop()
         server.shutdown()

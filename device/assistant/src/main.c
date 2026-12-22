@@ -1506,6 +1506,29 @@ static void *ota_thread_func(void *arg)
         strncpy(app->device_mac, app->config.device_mac, sizeof(app->device_mac) - 1);
     }
 
+    /* 免激活直连模式或已配置自定义 WS URL：直接跳过 xiaozhi.me OTA 激活流程 */
+    if (app->skip_activation || app->custom_ws_url[0])
+    {
+        if (app->custom_ws_url[0])
+            strncpy(app->config.ws_url, app->custom_ws_url, sizeof(app->config.ws_url) - 1);
+        else if (!app->config.ws_url[0])
+            strncpy(app->config.ws_url, DEFAULT_WS_URL, sizeof(app->config.ws_url) - 1);
+        app->config.has_ws_config = 1;
+        app->config.needs_activation = 0;
+        app->needs_activation = 0;
+        app->ota_config_received = 1;
+        app->ota_done = 1;
+        PLOG_I("OTA", "免激活直连模式已就绪，跳过 OTA 激活检查: ws_url=%s", app->config.ws_url);
+
+        if (app->self_pipe[1] >= 0)
+        {
+            char c = 'O';
+            write(app->self_pipe[1], &c, 1);
+        }
+        kill(getpid(), SIGUSR1);
+        return NULL;
+    }
+
     /* 重试3次获取OTA配置 */
     int retries = 0;
     while (retries < 3 && g_running)
@@ -2860,6 +2883,18 @@ int main(int argc, char *argv[])
     g_app.listening_mode = LISTENING_MODE_AUTOSTOP;
     app->precache_enabled = read_precache_enabled();
     PLOG_I("INIT", "音频预缓存: %s", app->precache_enabled ? "已启用" : "已禁用");
+    app->skip_activation = 1; /* 默认开启免激活直连模式 */
+    {
+        FILE *sfp = fopen("/var/upgrade/.skip_activation", "r");
+        if (sfp)
+        {
+            char sbuf[16] = {0};
+            if (fgets(sbuf, sizeof(sbuf), sfp))
+                app->skip_activation = (sbuf[0] == '0') ? 0 : 1;
+            fclose(sfp);
+        }
+    }
+    PLOG_I("INIT", "免激活直连模式: %s", app->skip_activation ? "已启用" : "已禁用");
     read_custom_ws_url(app->custom_ws_url, sizeof(app->custom_ws_url));
     if (app->custom_ws_url[0])
         PLOG_I("INIT", "自定义WS URL: %s", app->custom_ws_url);
@@ -3100,8 +3135,26 @@ int main(int argc, char *argv[])
         PLOG_I("INIT", "OTA线程已启动 (128KB栈)");
     }
 
-    /* 初始状态转换到Activating */
-    state_machine_transition(&app->sm, kStateActivating);
+    /* 免激活模式或已配自定义WS URL：启动即进入 Idle，无需激活等待 */
+    if (app->skip_activation || app->custom_ws_url[0])
+    {
+        if (app->custom_ws_url[0])
+            strncpy(app->config.ws_url, app->custom_ws_url, sizeof(app->config.ws_url) - 1);
+        else if (!app->config.ws_url[0])
+            strncpy(app->config.ws_url, DEFAULT_WS_URL, sizeof(app->config.ws_url) - 1);
+        app->config.has_ws_config = 1;
+        app->config.needs_activation = 0;
+        app->needs_activation = 0;
+        app->ota_config_received = 1;
+        state_machine_transition(&app->sm, kStateIdle);
+        api_server_write_status();
+        api_server_write_config();
+    }
+    else
+    {
+        /* 初始状态转换到Activating */
+        state_machine_transition(&app->sm, kStateActivating);
+    }
     app->state_enter_time_ms = get_time_ms();
     app->last_activation_check_ms = get_time_ms();
     app->last_activation_retry_ms = get_time_ms();
@@ -3271,7 +3324,35 @@ int main(int argc, char *argv[])
                     *eq = '\0';
                     char *key = tok;
                     char *val = eq + 1;
-                    if (strcmp(key, "ws_url") == 0 && val[0])
+                    if (strcmp(key, "custom_ws_url") == 0)
+                    {
+                        if (app->proto_initialized && protocol_handler_is_connected(&app->proto))
+                        {
+                            PLOG_I("API", "custom_ws_url变更前断开连接");
+                            protocol_handler_disconnect(&app->proto);
+                        }
+                        memset(app->custom_ws_url, 0, sizeof(app->custom_ws_url));
+                        if (val[0])
+                        {
+                            strncpy(app->custom_ws_url, val, sizeof(app->custom_ws_url) - 1);
+                            strncpy(app->config.ws_url, val, sizeof(app->config.ws_url) - 1);
+                            app->config.has_ws_config = 1;
+                            app->config.needs_activation = 0;
+                            app->needs_activation = 0;
+                            app->ota_config_received = 1;
+                            app->ota_done = 1;
+                            if (state_machine_get_state(&app->sm) == kStateActivating)
+                                state_machine_transition(&app->sm, kStateIdle);
+                            PLOG_I("API", "custom_ws_url 已更新为 %s", app->custom_ws_url);
+                        }
+                        else
+                        {
+                            PLOG_I("API", "custom_ws_url 已清空");
+                        }
+                        api_server_write_status();
+                        api_server_write_config();
+                    }
+                    else if (strcmp(key, "ws_url") == 0 && val[0])
                     {
                         if (app->proto_initialized && protocol_handler_is_connected(&app->proto))
                         {
@@ -3280,7 +3361,15 @@ int main(int argc, char *argv[])
                         }
                         strncpy(app->config.ws_url, val, sizeof(app->config.ws_url) - 1);
                         app->config.has_ws_config = 1;
+                        app->config.needs_activation = 0;
+                        app->needs_activation = 0;
+                        app->ota_config_received = 1;
+                        app->ota_done = 1;
+                        if (state_machine_get_state(&app->sm) == kStateActivating)
+                            state_machine_transition(&app->sm, kStateIdle);
                         PLOG_I("API", "ws_url 已更新为 %s", app->config.ws_url);
+                        api_server_write_status();
+                        api_server_write_config();
                     }
                 }
                 tok = sep ? sep + 1 : NULL;

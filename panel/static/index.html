@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>小智 · 智伴</title>
-<link rel="stylesheet" href="/style.css?v=35">
+<link rel="stylesheet" href="/style.css?v=36">
 </head>
 <body>
 <canvas id="particles"></canvas>
@@ -261,6 +261,13 @@
               </div>
 
               <div class="settings-group-title">基本设置</div>
+              <div class="use-limit-row" style="margin-bottom:10px">
+                <label class="svc-toggle use-limit-switch">
+                  <input type="checkbox" id="cfgSkipActivation" checked>
+                  <span class="svc-toggle-track"><span class="svc-toggle-thumb"></span></span>
+                </label>
+                <span class="use-limit-label">免激活直连模式 <span class="tip-ico" data-tip="开启后机器人跳过 xiaozhi.me 官方激活码验证，启动直接进入待唤醒状态，配合下方「本地 AI 语音网关」即可免激活使用自选大模型。" tabindex="-1">!</span></span>
+              </div>
               <div class="form-group">
                 <label class="form-label">监听模式 <span class="tip-ico" data-tip="AutoStop（一问一答）：助手说完再听你讲，识别更稳，适合日常问答。Realtime（实时打断）：可随时插话打断助手，互动更自然，需配合 AEC 回声消除。" tabindex="-1">!</span></label>
                 <select id="cfgListeningMode" class="select">
@@ -276,7 +283,7 @@
                 </select>
               </div>
               <div class="form-group">
-                <label class="form-label">MCP 接入点 <span class="tip-ico" data-tip="助手连接的智能体服务端点，从 xiaozhi.me 控制台获取（设备管理 → 智能体 → 接入点），格式 wss://...。编辑栏实时显示当前生效地址，修改后点「保存配置」生效。" tabindex="-1">!</span></label>
+                <label class="form-label">MCP 接入点 <span class="tip-ico" data-tip="助手连接的智能体服务端点，从 xiaozhi.me 控制台获取（设备管理 → 智能体 → 接入点），格式 wss://...。使用本地 AI 网关时无需填写。" tabindex="-1">!</span></label>
                 <input type="text" id="cfgMcpEndpoint" class="input-text" value="" placeholder="wss://api.xiaozhi.me/mcp/?token=...">
               </div>
               <div class="form-group">
@@ -409,6 +416,252 @@
           </div>
           <div class="section-overlay" id="assistantOverlay" style="display:none"><div class="spinner"></div><div class="overlay-text" id="assistantOverlayText"></div></div>
           <div class="section-overlay not-installed-overlay" id="assistantNotInstalledOverlay" style="display:none"><div class="overlay-text" id="notInstalledText">未安装语音助手</div><button class="btn btn-primary" onclick="doDeploy()" style="margin-top:12px">部署语音助手</button></div>
+        </section>
+
+        <!-- 本地 AI 语音网关 & 大模型选择（免激活核心） -->
+        <section class="card" id="aiGatewaySection" style="margin-bottom:16px">
+          <div class="card-header">
+            <h2>本地 AI 语音网关 &amp; 大模型选择（免激活）</h2>
+            <div class="card-actions">
+              <span class="conn-status" id="aiGwStatusBadge"><span class="conn-dot disconnected"></span>未启动</span>
+              <button class="btn btn-primary btn-sm" onclick="applyGatewayToDevice()" id="btnApplyGateway">一键免激活直连机器人</button>
+            </div>
+          </div>
+
+          <div class="ai-gw-banner">
+            <div class="ai-gw-url-row">
+              <span class="stat-label">本机网关地址：</span>
+              <code id="aiGwWsUrl" class="value-mono">ws://127.0.0.1:8765/xiaozhi/v1/</code>
+              <span id="aiGwDeviceCount" class="badge">在线机器人: 0</span>
+              <span id="aiGwBackendChips" class="ai-chip-row"></span>
+            </div>
+            <div class="form-hint" id="aiLlmProviderHint">选择任意大模型并保存，点击右上角「一键免激活直连机器人」即可跳过 xiaozhi.me 激活直接语音对话。</div>
+          </div>
+
+          <div class="grid-2col" style="margin-top:12px">
+            <div>
+              <div class="settings-group-title" style="margin-top:0">大模型 (LLM) 配置</div>
+              <div class="form-group">
+                <label class="form-label">大模型厂商</label>
+                <select id="aiLlmProvider" class="select" onchange="onLlmProviderChange()"></select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">模型选择 <button type="button" class="btn btn-ghost btn-xs" id="btnFetchOllama" onclick="fetchOllamaModels()" style="display:none;margin-left:6px">检测本机模型</button></label>
+                <div style="display:flex;gap:6px">
+                  <select id="aiLlmModelPreset" class="select" style="flex:1" onchange="onLlmModelPresetChange()"></select>
+                  <input type="text" id="aiLlmModel" class="input-text" style="flex:1" placeholder="模型名称，如 deepseek-chat">
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">API Base URL</label>
+                <input type="text" id="aiLlmBaseUrl" class="input-text value-mono" placeholder="https://api.deepseek.com/v1">
+              </div>
+              <div class="form-group">
+                <label class="form-label">API Key</label>
+                <input type="password" id="aiLlmApiKey" class="input-text value-mono" placeholder="sk-...（Ollama 本地模型可留空）" autocomplete="off">
+              </div>
+              <details class="advanced-fold">
+                <summary>人设提示词 &amp; 网关端口</summary>
+                <div class="fold-body">
+                  <div class="form-group">
+                    <label class="form-label">系统提示词 (System Prompt)</label>
+                    <textarea id="aiLlmSystemPrompt" class="input-text ai-textarea" rows="3"></textarea>
+                  </div>
+                  <div class="form-group" style="display:flex;gap:10px">
+                    <div style="flex:1">
+                      <label class="form-label">网关监听端口</label>
+                      <input type="number" id="aiGwPort" class="input-text" value="8765" min="1024" max="65535">
+                    </div>
+                    <div style="flex:1">
+                      <label class="form-label">静音断句时长 (ms)</label>
+                      <input type="number" id="aiVadSilence" class="input-text" value="1200" min="400" max="5000" step="100">
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div>
+              <div class="settings-group-title" style="margin-top:0">语音识别 (ASR) &amp; 语音合成 (TTS)</div>
+              <div class="form-group">
+                <label class="form-label">ASR 语音识别方式</label>
+                <select id="aiAsrMode" class="select" onchange="updateAsrTtsVisibility()">
+                  <option value="cloud">云端 ASR（推荐：硅基流动免费 SenseVoice / OpenAI / Groq）</option>
+                  <option value="local">本地离线 ASR（faster-whisper，无需网络/Key）</option>
+                </select>
+              </div>
+              <div id="aiAsrCloudBox">
+                <div class="form-group">
+                  <label class="form-label">云端 ASR 预设</label>
+                  <select id="aiAsrPreset" class="select" onchange="onAsrPresetChange()"></select>
+                </div>
+                <div class="form-group" style="display:flex;gap:6px">
+                  <input type="text" id="aiAsrBaseUrl" class="input-text value-mono" style="flex:1" placeholder="ASR Base URL">
+                  <input type="text" id="aiAsrModel" class="input-text" style="flex:1" placeholder="模型名">
+                </div>
+                <div class="form-group">
+                  <label class="form-label">ASR API Key（与大模型同厂商可留空自动复用）</label>
+                  <input type="password" id="aiAsrApiKey" class="input-text value-mono" placeholder="留空则尝试复用上方 LLM Key" autocomplete="off">
+                </div>
+              </div>
+              <div id="aiAsrLocalBox" style="display:none">
+                <div class="form-group">
+                  <label class="form-label">faster-whisper 模型规格</label>
+                  <select id="aiAsrLocalModel" class="select">
+                    <option value="tiny">tiny（极快，约 75MB）</option>
+                    <option value="base" selected>base（均衡推荐，约 140MB）</option>
+                    <option value="small">small（更准，约 460MB）</option>
+                    <option value="medium">medium（高精度，约 1.5GB）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label">TTS 语音合成</label>
+                <select id="aiTtsMode" class="select" onchange="updateAsrTtsVisibility()">
+                  <option value="edge">Edge-TTS（免费中文神经语音，无需 API Key）</option>
+                  <option value="openai">OpenAI 兼容 TTS (/v1/audio/speech)</option>
+                </select>
+              </div>
+              <div id="aiTtsEdgeBox" class="form-group" style="display:flex;gap:6px">
+                <select id="aiTtsEdgeVoice" class="select" style="flex:2"></select>
+                <input type="text" id="aiTtsEdgeRate" class="input-text" style="flex:1" value="+0%" placeholder="语速如 +10%">
+              </div>
+              <div id="aiTtsOpenaiBox" style="display:none">
+                <div class="form-group" style="display:flex;gap:6px">
+                  <input type="text" id="aiTtsBaseUrl" class="input-text value-mono" style="flex:2" placeholder="https://api.openai.com/v1">
+                  <input type="text" id="aiTtsVoice" class="input-text" style="flex:1" placeholder="alloy">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-accent" onclick="saveAiConfig()">保存 AI 与媒体配置</button>
+            <button class="btn btn-primary" onclick="applyGatewayToDevice()">保存并一键免激活应用到机器人</button>
+            <a class="btn btn-ghost" href="/player" target="_blank">打开 NAS / 媒体播放器窗口</a>
+          </div>
+
+          <div class="ai-test-box">
+            <div class="ai-test-row">
+              <input type="text" id="aiTestInput" class="input-text" placeholder="输入测试指令：例如「放一首周杰伦的晴天」「放电影流浪地球」「播放NAS学习类视频」" onkeydown="if(event.key==='Enter')sendAiTestChat()">
+              <button class="btn btn-primary btn-sm" id="btnAiTestSend" onclick="sendAiTestChat()">发送测试</button>
+            </div>
+            <div id="aiChatLog" class="ai-chat-log"><div class="empty-state" style="padding:8px">暂无对话记录 — 可直接在此测试大模型回复、抖音播放或 NAS 视频点播</div></div>
+          </div>
+        </section>
+
+        <!-- 抖音网页版播放 & NAS 视频库（学习类 / 电影类） -->
+        <section class="card" id="mediaCenterSection" style="margin-bottom:16px">
+          <div class="card-header">
+            <h2>抖音网页版播放 &amp; NAS 视频库（学习类 / 电影类）</h2>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm" onclick="scanNasLibrary()">扫描 NAS</button>
+              <a class="btn btn-accent btn-sm" href="/player" target="_blank">独立播放器</a>
+            </div>
+          </div>
+
+          <div class="now-playing-bar" id="nowPlayingBar">
+            <div class="now-playing-info">
+              <span class="badge" id="npBadge">空闲</span>
+              <span id="npTitle" class="now-playing-title">当前无正在播放的媒体</span>
+              <a id="npLink" href="#" target="_blank" class="btn btn-ghost btn-xs" style="display:none">打开链接</a>
+            </div>
+            <div class="now-playing-btns">
+              <button class="btn btn-ghost btn-xs" onclick="mediaControl('prev')">上一个</button>
+              <button class="btn btn-ghost btn-xs" onclick="mediaControl('pause')">暂停</button>
+              <button class="btn btn-ghost btn-xs" onclick="mediaControl('resume')">继续</button>
+              <button class="btn btn-ghost btn-xs" onclick="mediaControl('next')">下一个</button>
+              <button class="btn btn-danger btn-xs" onclick="mediaControl('stop')">停止</button>
+            </div>
+          </div>
+
+          <div class="grid-2col" style="margin-top:12px">
+            <!-- 抖音网页版播放区 -->
+            <div class="media-subcard">
+              <div class="settings-group-title" style="margin-top:0">🎵 抖音网页版（放歌 / 放电影）</div>
+              <div class="form-group">
+                <label class="form-label">快速点播（语音同样支持说「放歌 xxx」「放电影 xxx」）</label>
+                <div style="display:flex;gap:6px">
+                  <input type="text" id="douyinQuery" class="input-text" placeholder="输入歌名、电影名或抖音视频链接">
+                  <button class="btn btn-primary btn-sm" onclick="quickDouyinPlay('music')">放歌</button>
+                  <button class="btn btn-accent btn-sm" onclick="quickDouyinPlay('movie')">放电影</button>
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">放歌播放位置</label>
+                <select id="aiDouyinMusicTarget" class="select">
+                  <option value="browser">电脑浏览器打开抖音网页版播放（最稳定）</option>
+                  <option value="robot">提取抖音音频流推送到机器人喇叭播放（失败自动回退浏览器）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">抖音网页版打开方式</label>
+                <select id="aiDouyinBrowserMode" class="select">
+                  <option value="system">自动在电脑默认浏览器打开抖音网页版</option>
+                  <option value="panel">仅推送链接到面板播放条（手动点击打开）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">提取抖音音频 Cookie 来源（可选，仅机器人喇叭模式需要）</label>
+                <select id="aiDouyinCookies" class="select">
+                  <option value="">不使用 Cookie</option>
+                  <option value="edge">Microsoft Edge 浏览器</option>
+                  <option value="chrome">Google Chrome 浏览器</option>
+                  <option value="firefox">Firefox 浏览器</option>
+                </select>
+              </div>
+              <button class="btn btn-accent btn-sm" onclick="saveAiConfig()">保存抖音设置</button>
+            </div>
+
+            <!-- NAS 视频源管理 -->
+            <div class="media-subcard">
+              <div class="settings-group-title" style="margin-top:0">🎞️ NAS 视频目录源配置</div>
+              <div class="form-group">
+                <label class="form-label">NAS 播放方式</label>
+                <select id="aiNasPlayMode" class="select" onchange="saveAiConfig()">
+                  <option value="web">内置网页播放器（支持语音暂停/切集/进度条，推荐 MP4/WebM）</option>
+                  <option value="system">本机系统默认播放器（兼容 MKV/AVI/RMVB 等全部格式）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">添加 NAS 文件夹（支持 \\IP\共享、盘符 Z:\、/mnt/nas）</label>
+                <div class="nas-add-row">
+                  <input type="text" id="nasNewName" class="input-text" placeholder="名称（如 英语课 / 电影库）" style="flex:1">
+                  <select id="nasNewCat" class="select" style="width:118px">
+                    <option value="study">📚 学习类</option>
+                    <option value="movie">🎬 电影类</option>
+                    <option value="auto">🤖 自动归类</option>
+                  </select>
+                </div>
+                <div style="display:flex;gap:6px;margin-top:6px">
+                  <input type="text" id="nasNewPath" class="input-text value-mono" placeholder="例如 \\192.168.1.10\video\study 或 /mnt/nas/movies" style="flex:1">
+                  <button class="btn btn-primary btn-sm" onclick="addNasSource()">添加并扫描</button>
+                </div>
+              </div>
+              <div id="nasSourceList" class="nas-source-list">
+                <div class="empty-state" style="padding:10px">尚未添加 NAS 目录</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- NAS 分类视频浏览器（学习类 / 电影类） -->
+          <div class="nas-browser">
+            <div class="nas-browser-head">
+              <div class="nas-tabs" id="nasCatTabs">
+                <button class="nas-tab active" data-cat="" onclick="switchNasCategory('')">全部 (<span id="nasCntAll">0</span>)</button>
+                <button class="nas-tab" data-cat="study" onclick="switchNasCategory('study')">📚 学习类 (<span id="nasCntStudy">0</span>)</button>
+                <button class="nas-tab" data-cat="movie" onclick="switchNasCategory('movie')">🎬 电影类 (<span id="nasCntMovie">0</span>)</button>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <input type="text" id="nasSearchInput" class="input-text" placeholder="搜索 NAS 视频..." style="width:200px" oninput="loadNasVideos()">
+              </div>
+            </div>
+            <div id="nasScanErrors" class="form-hint" style="color:#f59e0b;margin-bottom:6px;display:none"></div>
+            <div id="nasVideoList" class="nas-video-list">
+              <div class="empty-state">请先在上方添加 NAS 视频目录并扫描，机器人即可按「学习类 / 电影类」语音点播</div>
+            </div>
+          </div>
         </section>
 
         <!-- 第三排: 进程管理 + 文件管理 -->
@@ -677,6 +930,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=53"></script>
+<script src="/app.js?v=54"></script>
 </body>
 </html>

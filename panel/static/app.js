@@ -1822,6 +1822,9 @@ async function refreshConfig() {
         /* MCP 接入点实时显示当前生效配置: 自定义接入点优先, 未设时回落
          * 当前 WS 地址(与「当前 WS URL」行为一致), 不再显示空栏 */
         $('cfgMcpEndpoint').value = r.mcp_endpoint || r.ws_url || '';
+        if (r.skip_activation !== undefined && $('cfgSkipActivation')) {
+            $('cfgSkipActivation').checked = !!r.skip_activation;
+        }
         if (r.listening_mode) $('cfgListeningMode').value = r.listening_mode;
         if (r.aec_mode) $('cfgAecMode').value = r.aec_mode;
         if (r.log_level) $('cfgSairLogLevel').value = r.log_level;
@@ -2088,6 +2091,7 @@ async function doCleanup() {
 
 async function saveAssistantConfig() {
     var config = {};
+    if ($('cfgSkipActivation')) config.skip_activation = $('cfgSkipActivation').checked ? 1 : 0;
     var mcpEndpoint = $('cfgMcpEndpoint').value.trim();
     if (mcpEndpoint) config.mcp_endpoint = mcpEndpoint;
     var logLevel = $('cfgSairLogLevel').value;
@@ -2152,6 +2156,7 @@ async function saveXwebdConfig() {
 
 async function restoreAssistantDefaults() {
     if (!await showConfirm('确定恢复助手配置为默认值？（使用时长限制一并重置）', {icon: '🔄'})) return;
+    if ($('cfgSkipActivation')) $('cfgSkipActivation').checked = true;
     $('cfgMcpEndpoint').value = '';
     $('cfgSairLogLevel').value = 'INFO';
     $('cfgListeningMode').value = 'autostop';
@@ -2175,6 +2180,7 @@ async function restoreAssistantDefaults() {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+            skip_activation: 1,
             mcp_endpoint: '',
             log_level: 'INFO',
             listening_mode: 'autostop',
@@ -3237,6 +3243,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     connectPanelSSE();
     refreshLogPanel('panel', false);
+    initAiGatewayAndMedia();
     window.addEventListener('resize', updateViewportHeight);
 
     // 滚动 bug 修复: viewport 高度此前只在模式切换/个别数据回调时重算,
@@ -3249,3 +3256,559 @@ document.addEventListener('DOMContentLoaded', function() {
         ro.observe($('wirelessPage'));
     }
 });
+
+/* ==================== 本地 AI 语音网关 / 大模型 / 抖音 / NAS 视频中心 ==================== */
+var AI_STATE = {
+    presets: null,
+    config: null,
+    nasSources: [],
+    nasCategory: '',
+    pollTimer: null,
+};
+
+function _escHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+        return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+}
+
+async function initAiGatewayAndMedia() {
+    if (!$('aiGatewaySection')) return;
+    await loadAiConfig();
+    await loadNasVideos();
+    if (!AI_STATE.pollTimer) {
+        AI_STATE.pollTimer = setInterval(function() {
+            if (!document.hidden) refreshAiAndMediaStatus();
+        }, 4000);
+    }
+}
+
+async function loadAiConfig() {
+    var r = await api('/api/ai/config');
+    if (r.error || !r.config) return;
+    AI_STATE.presets = r.presets || {};
+    AI_STATE.config = r.config;
+    AI_STATE.nasSources = (r.config.nas && Array.isArray(r.config.nas.sources)) ? r.config.nas.sources.slice() : [];
+
+    /* 填充大模型厂商下拉 */
+    var providers = (AI_STATE.presets.llm_providers) || {};
+    var provSel = $('aiLlmProvider');
+    if (provSel) {
+        provSel.innerHTML = Object.keys(providers).map(function(k) {
+            return '<option value="' + _escHtml(k) + '">' + _escHtml(providers[k].name || k) + '</option>';
+        }).join('');
+        provSel.value = (r.config.llm && r.config.llm.provider) || 'deepseek';
+    }
+
+    /* 填充云端 ASR 预设下拉 */
+    var asrPresets = (AI_STATE.presets.asr_cloud_presets) || {};
+    var asrSel = $('aiAsrPreset');
+    if (asrSel) {
+        asrSel.innerHTML = Object.keys(asrPresets).map(function(k) {
+            return '<option value="' + _escHtml(k) + '">' + _escHtml(asrPresets[k].name || k) + '</option>';
+        }).join('');
+        asrSel.value = (r.config.asr && r.config.asr.cloud_preset) || 'siliconflow';
+    }
+
+    /* 填充 Edge-TTS 音色下拉 */
+    var voices = (AI_STATE.presets.edge_tts_voices) || [];
+    var voiceSel = $('aiTtsEdgeVoice');
+    if (voiceSel) {
+        voiceSel.innerHTML = voices.map(function(v) {
+            return '<option value="' + _escHtml(v.id) + '">' + _escHtml(v.name) + '</option>';
+        }).join('');
+    }
+
+    /* 回填各项配置 */
+    var llm = r.config.llm || {};
+    populateLlmModels(llm.provider || 'deepseek', llm.model || '');
+    if ($('aiLlmBaseUrl')) $('aiLlmBaseUrl').value = llm.base_url || '';
+    if ($('aiLlmApiKey')) $('aiLlmApiKey').value = llm.api_key || '';
+    if ($('aiLlmModel')) $('aiLlmModel').value = llm.model || '';
+    if ($('aiLlmSystemPrompt')) $('aiLlmSystemPrompt').value = llm.system_prompt || '';
+
+    var gw = r.config.gateway || {};
+    if ($('aiGwPort')) $('aiGwPort').value = gw.port || 8765;
+    if ($('aiVadSilence')) $('aiVadSilence').value = gw.vad_silence_ms || 1200;
+
+    var asr = r.config.asr || {};
+    if ($('aiAsrMode')) $('aiAsrMode').value = asr.mode || 'cloud';
+    if ($('aiAsrBaseUrl')) $('aiAsrBaseUrl').value = asr.base_url || '';
+    if ($('aiAsrModel')) $('aiAsrModel').value = asr.model || '';
+    if ($('aiAsrApiKey')) $('aiAsrApiKey').value = asr.api_key || '';
+    if ($('aiAsrLocalModel')) $('aiAsrLocalModel').value = asr.local_model || 'base';
+
+    var tts = r.config.tts || {};
+    if ($('aiTtsMode')) $('aiTtsMode').value = tts.mode || 'edge';
+    if ($('aiTtsEdgeVoice')) $('aiTtsEdgeVoice').value = tts.edge_voice || 'zh-CN-XiaoxiaoNeural';
+    if ($('aiTtsEdgeRate')) $('aiTtsEdgeRate').value = tts.edge_rate || '+0%';
+    if ($('aiTtsBaseUrl')) $('aiTtsBaseUrl').value = tts.base_url || 'https://api.openai.com/v1';
+    if ($('aiTtsVoice')) $('aiTtsVoice').value = tts.voice || 'alloy';
+
+    var dy = r.config.douyin || {};
+    if ($('aiDouyinMusicTarget')) $('aiDouyinMusicTarget').value = dy.music_target || 'browser';
+    if ($('aiDouyinBrowserMode')) $('aiDouyinBrowserMode').value = dy.browser_mode || 'system';
+    if ($('aiDouyinCookies')) $('aiDouyinCookies').value = dy.cookies_from_browser || '';
+
+    var nas = r.config.nas || {};
+    if ($('aiNasPlayMode')) $('aiNasPlayMode').value = nas.play_mode || 'web';
+
+    updateAsrTtsVisibility();
+    updateProviderHint();
+    renderNasSources();
+    if (r.status) renderGatewayStatus(r.status);
+    if (r.media) renderNowPlaying(r.media);
+    if (r.nas_summary) updateNasSummaryBadges(r.nas_summary);
+}
+
+function populateLlmModels(providerKey, selectedModel) {
+    var providers = (AI_STATE.presets && AI_STATE.presets.llm_providers) || {};
+    var info = providers[providerKey] || {};
+    var models = info.models || [];
+    var sel = $('aiLlmModelPreset');
+    if (sel) {
+        var opts = models.map(function(m) {
+            return '<option value="' + _escHtml(m) + '">' + _escHtml(m) + '</option>';
+        });
+        opts.push('<option value="__custom__">自定义模型名 →</option>');
+        sel.innerHTML = opts.join('');
+        if (selectedModel && models.indexOf(selectedModel) >= 0) {
+            sel.value = selectedModel;
+        } else if (models.length && !selectedModel) {
+            sel.value = info.default_model || models[0];
+        } else {
+            sel.value = '__custom__';
+        }
+    }
+    var btnOllama = $('btnFetchOllama');
+    if (btnOllama) btnOllama.style.display = (providerKey === 'ollama') ? 'inline-flex' : 'none';
+}
+
+function updateProviderHint() {
+    var providers = (AI_STATE.presets && AI_STATE.presets.llm_providers) || {};
+    var p = $('aiLlmProvider') ? $('aiLlmProvider').value : '';
+    var info = providers[p] || {};
+    if ($('aiLlmProviderHint') && info.hint) {
+        $('aiLlmProviderHint').textContent = '当前厂商提示：' + info.hint + '。保存后点右上角「一键免激活直连机器人」即可免激活使用。';
+    }
+}
+
+function onLlmProviderChange() {
+    var providers = (AI_STATE.presets && AI_STATE.presets.llm_providers) || {};
+    var p = $('aiLlmProvider').value;
+    var info = providers[p] || {};
+    if (info.base_url) $('aiLlmBaseUrl').value = info.base_url;
+    var defModel = info.default_model || (info.models && info.models[0]) || '';
+    populateLlmModels(p, defModel);
+    if (defModel) $('aiLlmModel').value = defModel;
+    updateProviderHint();
+}
+
+function onLlmModelPresetChange() {
+    var v = $('aiLlmModelPreset').value;
+    if (v && v !== '__custom__') $('aiLlmModel').value = v;
+}
+
+function onAsrPresetChange() {
+    var presets = (AI_STATE.presets && AI_STATE.presets.asr_cloud_presets) || {};
+    var p = $('aiAsrPreset').value;
+    var info = presets[p] || {};
+    if (info.base_url) $('aiAsrBaseUrl').value = info.base_url;
+    if (info.model) $('aiAsrModel').value = info.model;
+}
+
+function updateAsrTtsVisibility() {
+    var asrMode = $('aiAsrMode') ? $('aiAsrMode').value : 'cloud';
+    if ($('aiAsrCloudBox')) $('aiAsrCloudBox').style.display = (asrMode === 'cloud') ? 'block' : 'none';
+    if ($('aiAsrLocalBox')) $('aiAsrLocalBox').style.display = (asrMode === 'local') ? 'block' : 'none';
+
+    var ttsMode = $('aiTtsMode') ? $('aiTtsMode').value : 'edge';
+    if ($('aiTtsEdgeBox')) $('aiTtsEdgeBox').style.display = (ttsMode === 'edge') ? 'flex' : 'none';
+    if ($('aiTtsOpenaiBox')) $('aiTtsOpenaiBox').style.display = (ttsMode === 'openai') ? 'block' : 'none';
+}
+
+async function fetchOllamaModels() {
+    toast('正在检测本机 Ollama 模型...', 'info');
+    var r = await api('/api/ai/ollama-models');
+    if (r.ok && r.models && r.models.length) {
+        if (AI_STATE.presets && AI_STATE.presets.llm_providers && AI_STATE.presets.llm_providers.ollama) {
+            AI_STATE.presets.llm_providers.ollama.models = r.models;
+        }
+        populateLlmModels('ollama', r.models[0]);
+        $('aiLlmModel').value = r.models[0];
+        toast('检测到 ' + r.models.length + ' 个本机 Ollama 模型', 'success');
+    } else {
+        toast(r.error || '未检测到 Ollama 模型，请确认 Ollama 已启动', 'error');
+    }
+}
+
+function collectAiConfigPayload() {
+    return {
+        gateway: {
+            enabled: true,
+            port: parseInt($('aiGwPort').value, 10) || 8765,
+            vad_silence_ms: parseInt($('aiVadSilence').value, 10) || 1200,
+        },
+        llm: {
+            provider: $('aiLlmProvider').value,
+            base_url: $('aiLlmBaseUrl').value.trim(),
+            api_key: $('aiLlmApiKey').value.trim(),
+            model: $('aiLlmModel').value.trim(),
+            system_prompt: $('aiLlmSystemPrompt').value,
+        },
+        asr: {
+            mode: $('aiAsrMode').value,
+            cloud_preset: $('aiAsrPreset').value,
+            base_url: $('aiAsrBaseUrl').value.trim(),
+            api_key: $('aiAsrApiKey').value.trim(),
+            model: $('aiAsrModel').value.trim(),
+            local_model: $('aiAsrLocalModel').value,
+        },
+        tts: {
+            mode: $('aiTtsMode').value,
+            edge_voice: $('aiTtsEdgeVoice').value,
+            edge_rate: $('aiTtsEdgeRate').value.trim() || '+0%',
+            base_url: $('aiTtsBaseUrl').value.trim(),
+            voice: $('aiTtsVoice').value.trim() || 'alloy',
+        },
+        douyin: {
+            music_target: $('aiDouyinMusicTarget').value,
+            movie_target: 'browser',
+            browser_mode: $('aiDouyinBrowserMode').value,
+            cookies_from_browser: $('aiDouyinCookies').value,
+        },
+        nas: {
+            enabled: true,
+            play_mode: $('aiNasPlayMode').value,
+            sources: AI_STATE.nasSources,
+        },
+    };
+}
+
+async function saveAiConfig(silent) {
+    var payload = collectAiConfigPayload();
+    var r = await api('/api/ai/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    if (r.ok) {
+        if (!silent) toast('AI 网关、大模型与媒体配置已保存', 'success');
+        if (r.status) renderGatewayStatus(r.status);
+        if (r.nas_summary) updateNasSummaryBadges(r.nas_summary);
+        return true;
+    }
+    toast('保存失败: ' + (r.error || ''), 'error');
+    return false;
+}
+
+async function applyGatewayToDevice() {
+    var saved = await saveAiConfig(true);
+    if (!saved) return;
+    if (!S.wl.connected) {
+        toast('配置已保存！请先在上方「无线模式」连接机器人后，再点此一键免激活直连', 'info');
+        return;
+    }
+    var r = await api('/api/ai/apply-to-device', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+    });
+    if (r.ok) {
+        toast('已配置免激活直连本机网关: ' + r.ws_url, 'success');
+        if ($('cfgSkipActivation')) $('cfgSkipActivation').checked = true;
+        if ($('cfgCustomWsUrl')) $('cfgCustomWsUrl').value = r.ws_url;
+        setTimeout(refreshConfig, 1000);
+    } else {
+        toast('应用到机器人失败: ' + (r.error || ''), 'error');
+    }
+}
+
+async function sendAiTestChat() {
+    var input = $('aiTestInput');
+    var text = (input.value || '').trim();
+    if (!text) return;
+    var btn = $('btnAiTestSend');
+    if (btn) btn.disabled = true;
+    await saveAiConfig(true);
+    try {
+        var r = await api('/api/ai/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: text }),
+        });
+        if (r.ok) {
+            input.value = '';
+            if (r.media) renderNowPlaying(r.media);
+            await refreshAiAndMediaStatus();
+        } else {
+            toast('测试失败: ' + (r.error || ''), 'error');
+        }
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+function renderGatewayStatus(st) {
+    if (!st) return;
+    var badge = $('aiGwStatusBadge');
+    if (badge) {
+        if (st.running) {
+            badge.innerHTML = '<span class="conn-dot connected"></span>运行中 :' + _escHtml(st.port);
+        } else {
+            badge.innerHTML = '<span class="conn-dot disconnected"></span>未启动';
+        }
+    }
+    if ($('aiGwWsUrl') && st.ws_url) $('aiGwWsUrl').textContent = st.ws_url;
+    if ($('aiGwDeviceCount')) {
+        var cnt = (st.connected_devices || []).length;
+        $('aiGwDeviceCount').textContent = '在线机器人: ' + cnt;
+    }
+    var chips = $('aiGwBackendChips');
+    if (chips && st.backends) {
+        var b = st.backends;
+        var items = [
+            { label: 'Edge-TTS', ok: b.edge_tts },
+            { label: 'Opus编码', ok: b.opus_encode_ready },
+            { label: '抖音音频流(yt-dlp)', ok: b.yt_dlp },
+            { label: '本地ASR', ok: b.faster_whisper },
+        ];
+        chips.innerHTML = items.map(function(it) {
+            return '<span class="ai-chip ' + (it.ok ? 'ok' : 'warn') + '">' +
+                (it.ok ? '✓ ' : '○ ') + it.label + '</span>';
+        }).join('');
+    }
+    var logEl = $('aiChatLog');
+    if (logEl && Array.isArray(st.recent_turns) && st.recent_turns.length) {
+        logEl.innerHTML = st.recent_turns.slice().reverse().map(function(t) {
+            var toolsHtml = (t.tools || []).map(function(ev) {
+                return '<div class="ai-turn-tool">⚡ 工具: ' + _escHtml(ev.tool) + ' → ' + _escHtml(ev.result) + '</div>';
+            }).join('');
+            return '<div class="ai-turn">' +
+                '<div class="ai-turn-user">' + (t.source === 'robot' ? '🎙️ 机器人' : '💬 面板测试') + ': ' + _escHtml(t.user) + '</div>' +
+                toolsHtml +
+                '<div class="ai-turn-reply">🤖 回复: ' + _escHtml(t.reply) + '</div>' +
+                '</div>';
+        }).join('');
+    }
+}
+
+function renderNowPlaying(media) {
+    if (!media) return;
+    var badge = $('npBadge');
+    var title = $('npTitle');
+    var link = $('npLink');
+    if (!media.active && media.status !== 'paused') {
+        if (badge) { badge.textContent = '空闲'; badge.className = 'badge'; }
+        if (title) title.textContent = '当前无正在播放的媒体';
+        if (link) link.style.display = 'none';
+        return;
+    }
+    var statusLabel = media.status === 'paused' ? '已暂停' : '播放中';
+    if (badge) {
+        badge.textContent = (media.category_label || media.source || '媒体') + ' · ' + statusLabel;
+        badge.className = 'badge ' + (media.category === 'study' ? 'cat-pill-study' : (media.category === 'movie' ? 'cat-pill-movie' : ''));
+    }
+    if (title) title.textContent = media.title || media.query || '--';
+    if (link) {
+        if (media.url) {
+            link.href = media.url;
+            link.textContent = media.source === 'douyin' ? '打开抖音网页版' : '打开播放器';
+            link.style.display = 'inline-flex';
+        } else {
+            link.style.display = 'none';
+        }
+    }
+}
+
+async function refreshAiAndMediaStatus() {
+    var r = await api('/api/ai/status');
+    if (r.error) return;
+    if (r.gateway) renderGatewayStatus(r.gateway);
+    if (r.media) renderNowPlaying(r.media);
+    if (r.nas_summary) updateNasSummaryBadges(r.nas_summary);
+}
+
+async function quickDouyinPlay(mediaType) {
+    var q = ($('douyinQuery').value || '').trim();
+    if (!q) {
+        toast('请输入歌名、电影名或抖音链接', 'error');
+        return;
+    }
+    await saveAiConfig(true);
+    var r = await api('/api/media/douyin/play', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q, media_type: mediaType }),
+    });
+    if (r.ok) {
+        toast(r.message || '已打开抖音网页版播放', 'success');
+        if ($('aiDouyinBrowserMode') && $('aiDouyinBrowserMode').value === 'panel' && r.url) {
+            window.open(r.url, '_blank');
+        }
+        await refreshAiAndMediaStatus();
+    } else {
+        toast('播放失败: ' + (r.error || ''), 'error');
+    }
+}
+
+async function mediaControl(action) {
+    var r = await api('/api/media/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: action }),
+    });
+    if (r.ok) {
+        toast(r.message || '已执行', 'info');
+        await refreshAiAndMediaStatus();
+    } else {
+        toast(r.error || '控制失败', 'error');
+    }
+}
+
+/* ==================== NAS 视频库（学习类 / 电影类） ==================== */
+
+function renderNasSources() {
+    var el = $('nasSourceList');
+    if (!el) return;
+    if (!AI_STATE.nasSources.length) {
+        el.innerHTML = '<div class="empty-state" style="padding:10px">尚未添加 NAS 目录（可分别添加学习类目录和电影类目录，或选择自动归类）</div>';
+        return;
+    }
+    el.innerHTML = AI_STATE.nasSources.map(function(src, idx) {
+        var cat = src.category || 'auto';
+        var pillCls = cat === 'study' ? 'cat-pill-study' : (cat === 'movie' ? 'cat-pill-movie' : 'cat-pill-auto');
+        var pillTxt = cat === 'study' ? '📚 学习类' : (cat === 'movie' ? '🎬 电影类' : '🤖 自动归类');
+        return '<div class="nas-source-item">' +
+            '<div style="min-width:0;flex:1">' +
+              '<div><strong>' + _escHtml(src.name || 'NAS目录') + '</strong> <span class="cat-pill ' + pillCls + '">' + pillTxt + '</span></div>' +
+              '<div class="nas-source-path">' + _escHtml(src.path) + '</div>' +
+            '</div>' +
+            '<button class="btn btn-danger btn-xs" onclick="removeNasSource(' + idx + ')">删除</button>' +
+            '</div>';
+    }).join('');
+}
+
+async function addNasSource() {
+    var name = ($('nasNewName').value || '').trim();
+    var path = ($('nasNewPath').value || '').trim();
+    var cat = $('nasNewCat').value || 'auto';
+    if (!path) {
+        toast('请填写 NAS 目录路径', 'error');
+        return;
+    }
+    AI_STATE.nasSources.push({
+        id: 'src_' + Date.now(),
+        name: name || path.split(/[\\/]/).filter(Boolean).pop() || 'NAS目录',
+        path: path,
+        category: cat,
+        enabled: true,
+    });
+    $('nasNewName').value = '';
+    $('nasNewPath').value = '';
+    renderNasSources();
+    await saveAiConfig(true);
+    await scanNasLibrary();
+}
+
+async function removeNasSource(idx) {
+    AI_STATE.nasSources.splice(idx, 1);
+    renderNasSources();
+    await saveAiConfig(true);
+    await scanNasLibrary();
+}
+
+async function scanNasLibrary() {
+    var r = await api('/api/nas/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (r.ok) {
+        toast('NAS 扫描完成，共 ' + (r.summary ? r.summary.total : 0) + ' 个视频', 'success');
+        await loadNasVideos();
+    } else {
+        toast('扫描失败: ' + (r.error || ''), 'error');
+    }
+}
+
+function switchNasCategory(cat) {
+    AI_STATE.nasCategory = cat;
+    document.querySelectorAll('#nasCatTabs .nas-tab').forEach(function(btn) {
+        btn.classList.toggle('active', btn.getAttribute('data-cat') === cat);
+    });
+    loadNasVideos();
+}
+
+function updateNasSummaryBadges(summary) {
+    if (!summary) return;
+    if ($('nasCntAll')) $('nasCntAll').textContent = summary.total || 0;
+    if ($('nasCntStudy')) $('nasCntStudy').textContent = summary.study_count || 0;
+    if ($('nasCntMovie')) $('nasCntMovie').textContent = summary.movie_count || 0;
+    var errEl = $('nasScanErrors');
+    if (errEl) {
+        if (summary.errors && summary.errors.length) {
+            errEl.style.display = 'block';
+            errEl.textContent = '⚠ ' + summary.errors.join('；');
+        } else {
+            errEl.style.display = 'none';
+        }
+    }
+}
+
+async function loadNasVideos() {
+    var q = ($('nasSearchInput') ? $('nasSearchInput').value.trim() : '');
+    var url = '/api/nas/videos?category=' + encodeURIComponent(AI_STATE.nasCategory || '') + '&q=' + encodeURIComponent(q);
+    var r = await api(url);
+    if (r.error) return;
+    updateNasSummaryBadges(r.summary);
+    var listEl = $('nasVideoList');
+    if (!listEl) return;
+    var videos = r.videos || [];
+    if (!videos.length) {
+        listEl.innerHTML = '<div class="empty-state">暂无匹配视频（添加 NAS 目录并点击「扫描 NAS」即可按学习类/电影类浏览与语音点播）</div>';
+        return;
+    }
+    listEl.innerHTML = videos.map(function(v) {
+        var isStudy = v.category === 'study';
+        var pillCls = isStudy ? 'cat-pill-study' : 'cat-pill-movie';
+        var pillTxt = isStudy ? '📚 学习类' : '🎬 电影类';
+        var nextCat = isStudy ? 'movie' : 'study';
+        var nextLabel = isStudy ? '改电影类' : '改学习类';
+        var subPath = [v.source_name, v.rel_dir].filter(Boolean).join(' / ');
+        return '<div class="nas-video-row">' +
+            '<div class="nas-video-info">' +
+              '<div class="nas-video-title"><span class="cat-pill ' + pillCls + '">' + pillTxt + '</span> ' + _escHtml(v.title) + '</div>' +
+              '<div class="nas-video-meta">' + _escHtml(subPath) + ' · ' + _escHtml(v.ext) + ' · ' + v.size_mb + ' MB</div>' +
+            '</div>' +
+            '<div class="nas-video-actions">' +
+              '<button class="btn btn-primary btn-xs" onclick="playNasVideo(\'' + _escHtml(v.id) + '\')">播放</button>' +
+              '<button class="btn btn-ghost btn-xs" onclick="toggleNasVideoCategory(\'' + _escHtml(v.id) + '\', \'' + nextCat + '\')">' + nextLabel + '</button>' +
+            '</div>' +
+            '</div>';
+    }).join('');
+}
+
+async function playNasVideo(id) {
+    var r = await api('/api/nas/play', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id }),
+    });
+    if (r.ok) {
+        toast(r.message || '开始播放 NAS 视频', 'success');
+        await refreshAiAndMediaStatus();
+    } else {
+        toast('播放失败: ' + (r.error || ''), 'error');
+    }
+}
+
+async function toggleNasVideoCategory(id, newCat) {
+    var r = await api('/api/nas/category', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id, category: newCat }),
+    });
+    if (r.ok) {
+        toast('已重新归类为 ' + r.category_label, 'success');
+        await loadNasVideos();
+    } else {
+        toast('归类失败: ' + (r.error || ''), 'error');
+    }
+}

@@ -106,19 +106,21 @@ void api_server_write_status(void)
     json_escape(g_app.config.activation_code, esc_code, sizeof(esc_code));
     char buf[512];
     int len = snprintf(buf, sizeof(buf),
-        "{\"state\":\"%s\",\"version\":\"%s\",\"activation_code\":\"%s\",\"activated\":%s}\n",
+        "{\"state\":\"%s\",\"version\":\"%s\",\"activation_code\":\"%s\",\"activated\":%s,\"skip_activation\":%s}\n",
         state_to_string(state),
         XIAOZHI_VERSION,
         esc_code,
-        g_app.config.has_ws_config ? "true" : "false");
+        (g_app.skip_activation || g_app.config.has_ws_config) ? "true" : "false",
+        g_app.skip_activation ? "true" : "false");
     write_file_atomic("/tmp/sair_status.json", buf, len);
 }
 
 void api_server_write_config(void)
 {
     int plog_lvl = plog_get_level();
-    char esc_ws_url[1024], esc_ws_token[512], esc_mcp[1024];
+    char esc_ws_url[1024], esc_custom_ws[1024], esc_ws_token[512], esc_mcp[1024];
     json_escape(g_app.config.ws_url, esc_ws_url, sizeof(esc_ws_url));
+    json_escape(g_app.custom_ws_url, esc_custom_ws, sizeof(esc_custom_ws));
     json_escape(g_app.config.ws_token, esc_ws_token, sizeof(esc_ws_token));
     json_escape(g_app.config.mcp_endpoint, esc_mcp, sizeof(esc_mcp));
     /* 会话息屏秒数(display_ctrl 域, libapconfig 持久) */
@@ -131,7 +133,8 @@ void api_server_write_config(void)
     int vol = (g_app.mcp.sound_get_sys_volume) ? g_app.mcp.sound_get_sys_volume() : -1;
     char buf[4096];
     int len = snprintf(buf, sizeof(buf),
-        "{\"ws_url\":\"%s\",\"ws_token\":\"%s\",\"log_level\":\"%s\","
+        "{\"ws_url\":\"%s\",\"custom_ws_url\":\"%s\",\"ws_token\":\"%s\",\"log_level\":\"%s\","
+        "\"skip_activation\":%d,"
         "\"listen_timeout\":%llu,\"session_timeout\":%llu,"
         "\"wakeup_cooldown\":%llu,\"ws_ping_interval\":%llu,"
         "\"mcp_endpoint\":\"%s\",\"listening_mode\":\"%s\",\"aec_mode\":\"%s\","
@@ -141,10 +144,12 @@ void api_server_write_config(void)
         "\"remain_sec\":%ld,\"locked\":%d,\"delay_until\":%ld,\"delay_tool\":%d,"
         "\"sched\":{\"enable\":%d,\"days\":%d,\"spans\":\"%s\",\"in_span\":%d}}}\n",
         esc_ws_url,
+        esc_custom_ws,
         esc_ws_token,
         plog_lvl == PLOG_LEVEL_DEBUG ? "DEBUG" :
         plog_lvl == PLOG_LEVEL_INFO  ? "INFO" :
         plog_lvl == PLOG_LEVEL_WARN  ? "WARN" : "ERROR",
+        g_app.skip_activation ? 1 : 0,
         (unsigned long long)g_app.listen_timeout_ms,
         (unsigned long long)g_app.session_timeout_ms,
         (unsigned long long)g_app.wakeup_cooldown_ms,
@@ -279,7 +284,7 @@ void api_server_check_commands(void)
     if (fd < 0)
         return;
 
-    char buf[2048];
+    char buf[4096];
     int n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0)
@@ -296,10 +301,34 @@ void api_server_check_commands(void)
     if (strcmp(cmd, "set_config") == 0)
     {
         char ws_url[512] = {0};
+        char custom_ws_url[512] = {0};
         char ws_token[512] = {0};
         char log_level[16] = {0};
 
-        if (parse_json_str(buf, "ws_url", ws_url, sizeof(ws_url)) == 0 && ws_url[0])
+        if (parse_json_str(buf, "custom_ws_url", custom_ws_url, sizeof(custom_ws_url)) == 0)
+        {
+            if (custom_ws_url[0] == '\0')
+            {
+                memset(g_app.pending_config_buf, 0, sizeof(g_app.pending_config_buf));
+                snprintf(g_app.pending_config_buf, sizeof(g_app.pending_config_buf), "custom_ws_url=;");
+                __sync_synchronize();
+                g_app.pending_api_config = 1;
+                PLOG_I(TAG, "custom_ws_url 清空已排队");
+            }
+            else if (strncmp(custom_ws_url, "wss://", 6) == 0 || strncmp(custom_ws_url, "ws://", 5) == 0)
+            {
+                memset(g_app.pending_config_buf, 0, sizeof(g_app.pending_config_buf));
+                snprintf(g_app.pending_config_buf, sizeof(g_app.pending_config_buf), "custom_ws_url=%s;", custom_ws_url);
+                __sync_synchronize();
+                g_app.pending_api_config = 1;
+                PLOG_I(TAG, "custom_ws_url 配置变更已排队: %s", custom_ws_url);
+            }
+            else
+            {
+                PLOG_E(TAG, "无效的 custom_ws_url 格式: %s", custom_ws_url);
+            }
+        }
+        else if (parse_json_str(buf, "ws_url", ws_url, sizeof(ws_url)) == 0 && ws_url[0])
         {
             if (strncmp(ws_url, "wss://", 6) == 0 || strncmp(ws_url, "ws://", 5) == 0)
             {
@@ -312,6 +341,31 @@ void api_server_check_commands(void)
             else
             {
                 PLOG_E(TAG, "无效的 ws_url 格式: %s", ws_url);
+            }
+        }
+
+        {
+            int skip_act = -1;
+            if (parse_json_int(buf, "skip_activation", &skip_act) == 0 && (skip_act == 0 || skip_act == 1))
+            {
+                g_app.skip_activation = skip_act;
+                FILE *sfp = fopen("/var/upgrade/.skip_activation", "w");
+                if (sfp)
+                {
+                    fprintf(sfp, "%d\n", skip_act);
+                    fclose(sfp);
+                }
+                if (skip_act == 1)
+                {
+                    g_app.config.has_ws_config = 1;
+                    g_app.config.needs_activation = 0;
+                    g_app.needs_activation = 0;
+                    g_app.ota_config_received = 1;
+                    g_app.ota_done = 1;
+                }
+                PLOG_I(TAG, "skip_activation=%d 已设置并持久化", skip_act);
+                api_server_write_status();
+                api_server_write_config();
             }
         }
 

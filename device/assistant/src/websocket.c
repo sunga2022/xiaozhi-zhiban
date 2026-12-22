@@ -20,6 +20,7 @@
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <fcntl.h>
@@ -249,6 +250,12 @@ static bool ws_send_handshake(websocket_t *ws)
     ws_generate_key(key, sizeof(key));
 
     /* 构造HTTP升级请求 */
+    char host_hdr[300];
+    if ((!ws->secure && ws->port != 80) || (ws->secure && ws->port != 443))
+        snprintf(host_hdr, sizeof(host_hdr), "%s:%d", ws->host, ws->port);
+    else
+        snprintf(host_hdr, sizeof(host_hdr), "%s", ws->host);
+
     char request[4096];
     int len = snprintf(request, sizeof(request),
                        "GET %s HTTP/1.1\r\n"
@@ -257,7 +264,7 @@ static bool ws_send_handshake(websocket_t *ws)
                        "Connection: Upgrade\r\n"
                        "Sec-WebSocket-Key: %s\r\n"
                        "Sec-WebSocket-Version: 13\r\n",
-                       ws->path, ws->host, key);
+                       ws->path, host_hdr, key);
 
     /* 添加自定义头部 */
     for (int i = 0; i < ws->header_count; i++)
@@ -696,7 +703,7 @@ bool websocket_connect(websocket_t *ws)
     }
     else
     {
-        /* 普通TCP连接 */
+        /* 普通TCP连接（局域网直连优先走IP直解析，免DNS延迟，带超时与取消检查） */
         ws->sockfd = socket(AF_INET, SOCK_STREAM, 0);
         if (ws->sockfd < 0)
         {
@@ -704,29 +711,95 @@ bool websocket_connect(websocket_t *ws)
             return false;
         }
 
-        /* DNS解析 */
-        struct hostent *he = gethostbyname(ws->host);
-        if (!he)
-        {
-            snprintf(ws->error, sizeof(ws->error), "DNS resolve failed");
-            close(ws->sockfd);
-            ws->sockfd = -1;
-            return false;
-        }
-
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = htons(ws->port);
-        memcpy(&addr.sin_addr, he->h_addr_list[0], he->h_length);
 
-        if (connect(ws->sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        if (inet_aton(ws->host, &addr.sin_addr) == 0)
         {
-            snprintf(ws->error, sizeof(ws->error), "TCP connect failed");
+            struct hostent *he = gethostbyname(ws->host);
+            if (!he)
+            {
+                snprintf(ws->error, sizeof(ws->error), "DNS resolve failed");
+                close(ws->sockfd);
+                ws->sockfd = -1;
+                return false;
+            }
+            memcpy(&addr.sin_addr, he->h_addr_list[0], he->h_length);
+        }
+
+        int flags = fcntl(ws->sockfd, F_GETFL, 0);
+        if (flags >= 0)
+            fcntl(ws->sockfd, F_SETFL, flags | O_NONBLOCK);
+
+        int cret = connect(ws->sockfd, (struct sockaddr *)&addr, sizeof(addr));
+        if (cret < 0 && errno != EINPROGRESS)
+        {
+            snprintf(ws->error, sizeof(ws->error), "TCP connect failed: %s", strerror(errno));
             close(ws->sockfd);
             ws->sockfd = -1;
             return false;
         }
+
+        if (cret < 0)
+        {
+            int64_t start = ws_get_time_ms();
+            bool connected = false;
+            while (ws_get_time_ms() - start < 10000)
+            {
+                if (ws->tls.aborted)
+                {
+                    snprintf(ws->error, sizeof(ws->error), "TCP connect aborted");
+                    close(ws->sockfd);
+                    ws->sockfd = -1;
+                    return false;
+                }
+                struct pollfd pfd;
+                pfd.fd = ws->sockfd;
+                pfd.events = POLLOUT;
+                int pret = poll(&pfd, 1, 200);
+                if (pret > 0)
+                {
+                    int so_err = 0;
+                    socklen_t so_len = sizeof(so_err);
+                    if (getsockopt(ws->sockfd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0)
+                    {
+                        connected = true;
+                        break;
+                    }
+                    snprintf(ws->error, sizeof(ws->error), "TCP connect error: %d", so_err);
+                    close(ws->sockfd);
+                    ws->sockfd = -1;
+                    return false;
+                }
+                else if (pret < 0 && errno != EINTR)
+                {
+                    snprintf(ws->error, sizeof(ws->error), "TCP connect poll error");
+                    close(ws->sockfd);
+                    ws->sockfd = -1;
+                    return false;
+                }
+            }
+            if (!connected)
+            {
+                snprintf(ws->error, sizeof(ws->error), "TCP connect timeout");
+                close(ws->sockfd);
+                ws->sockfd = -1;
+                return false;
+            }
+        }
+
+        if (flags >= 0)
+            fcntl(ws->sockfd, F_SETFL, flags);
+
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(ws->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(ws->sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int one = 1;
+        setsockopt(ws->sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
 
     /* 发送WebSocket握手请求 */

@@ -83,7 +83,7 @@ typedef struct app_context_t {
     volatile int pending_api_abort;
     volatile int pending_api_activate;
     volatile int pending_api_config;
-    char pending_config_buf[256];
+    char pending_config_buf[1024];
 
     uint64_t listen_timeout_ms;
     uint64_t session_timeout_ms;
@@ -94,6 +94,7 @@ typedef struct app_context_t {
     int listening_mode;
     int aec_mode;          /* AEC方案: 0=本地NLMS(默认) 1=云端(timestamp配对) */
     int precache_enabled;
+    int skip_activation;   /* 免激活直连模式: 1=跳过xiaozhi.me OTA激活(默认), 0=传统OTA激活 */
     char custom_ws_url[512];
 } app_context_t;
 
