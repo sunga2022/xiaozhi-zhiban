@@ -1,0 +1,15 @@
+# 本地 AI 语音网关可选依赖（Panel 控制面板本身仅依赖 Python 标准库，可直接启动）
+# 推荐全部安装以获得完整语音对话（Edge-TTS + Opus 转码 + 抖音音频提取）与离线语音识别体验：
+#   pip install -r panel/requirements.txt
+
+# 免费微软 Edge 语音合成（默认 TTS，无需 API Key）
+edge-tts>=6.1.12
+
+# 内置 FFmpeg/libopus 编解码（无需单独安装 ffmpeg.exe，用于 TTS/抖音音频转 Opus 推给机器人）
+av>=12.0.0
+
+# 抖音网页版音视频流解析（用于「放歌推送到机器人喇叭」模式）
+yt-dlp>=2024.12.0
+
+# 本地离线语音识别（可选：若使用云端 ASR 如硅基流动 SenseVoice / OpenAI Whisper，可不装此项）
+# faster-whisper>=1.0.3
